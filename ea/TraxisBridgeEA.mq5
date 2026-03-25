@@ -27,11 +27,6 @@ string g_last_http_body = "";
 string g_events_url = "";
 string g_handshake_url = "";
 ulong g_capture_sequence = 0;
-string g_pending_payloads[];
-string g_pending_summaries[];
-
-int TRAxisQueueLimit = 256;
-int TRAxisFlushBatchSize = 8;
 
 struct TraxisHttpResponse
   {
@@ -838,131 +833,6 @@ string BuildEventsPayload(const string event_json,const ulong capture_sequence)
    return json;
   }
 
-int PendingEventCount()
-  {
-   return ArraySize(g_pending_payloads);
-  }
-
-bool QueueTradeEvent(const MqlTradeTransaction &trans,const MqlTradeRequest &request,const MqlTradeResult &result)
-  {
-   ulong capture_sequence=++g_capture_sequence;
-   string event_json=BuildEventJson(trans,request,result,capture_sequence);
-   string payload=BuildEventsPayload(event_json,capture_sequence);
-   string summary=StringFormat("type=%s order=%I64u deal=%I64u position=%I64u symbol=%s",
-                               EnumToString(trans.type),
-                               trans.order,
-                               trans.deal,
-                               trans.position,
-                               trans.symbol);
-
-   int pending=PendingEventCount();
-   if(pending>=TRAxisQueueLimit)
-     {
-      g_last_send_status="queue_full";
-      g_last_send_at=CurrentIsoTimestamp();
-      g_last_error=StringFormat("Local MT5 queue is full (%d pending).",pending);
-      LogError("MT5 event dropped because the local queue is full.");
-      UpdateChartStatus();
-      return false;
-     }
-
-   ArrayResize(g_pending_payloads,pending+1);
-   ArrayResize(g_pending_summaries,pending+1);
-   g_pending_payloads[pending]=payload;
-   g_pending_summaries[pending]=summary;
-
-   g_last_send_status="queued";
-   g_last_send_at=CurrentIsoTimestamp();
-   g_last_error="";
-
-   LogInfo(StringFormat("Queued MT5 event %s pending=%d",
-                        summary,
-                        PendingEventCount()));
-   LogDebug("Queued events payload: "+TruncateForLog(payload,1200));
-   UpdateChartStatus();
-   return true;
-  }
-
-void RemoveFirstPendingEvent()
-  {
-   int pending=PendingEventCount();
-   if(pending<=0)
-      return;
-
-   for(int index=1; index<pending; index++)
-     {
-      g_pending_payloads[index-1]=g_pending_payloads[index];
-      g_pending_summaries[index-1]=g_pending_summaries[index];
-     }
-
-   ArrayResize(g_pending_payloads,pending-1);
-   ArrayResize(g_pending_summaries,pending-1);
-  }
-
-bool FlushOnePendingEvent()
-  {
-   int pending=PendingEventCount();
-   if(pending<=0)
-      return false;
-
-   string payload=g_pending_payloads[0];
-   string summary=g_pending_summaries[0];
-
-   LogInfo("Sending queued MT5 event "+summary);
-   TraxisHttpResponse response=SendJsonPost(g_events_url,payload);
-
-   g_last_http_status=response.status_code;
-   g_last_http_body=response.body;
-   g_last_send_at=CurrentIsoTimestamp();
-
-   if(response.ok)
-     {
-      RemoveFirstPendingEvent();
-      g_last_send_status="sent";
-      g_last_error="";
-      LogInfo(StringFormat("MT5 event accepted. http=%d pending=%d body=%s",
-                           response.status_code,
-                           PendingEventCount(),
-                           TruncateForLog(response.body,500)));
-      UpdateChartStatus();
-      return true;
-     }
-
-   g_last_send_status="error";
-   g_last_error=response.error_message;
-   if(response.body!="")
-      g_last_error=g_last_error+" body="+TruncateForLog(response.body,300);
-
-   if(response.status_code==-1)
-      LogError(StringFormat("MT5 queued event send failed. %s",g_last_error));
-   else
-      LogError(StringFormat("MT5 queued event rejected. http=%d body=%s",
-                            response.status_code,
-                            TruncateForLog(response.body,500)));
-
-   UpdateChartStatus();
-   return false;
-  }
-
-void FlushPendingEvents(const int max_events)
-  {
-   if(!EnableEventSending)
-      return;
-
-   int limit=max_events;
-   if(limit<=0)
-      limit=1;
-
-   for(int index=0; index<limit; index++)
-     {
-      if(PendingEventCount()<=0)
-         return;
-
-      if(!FlushOnePendingEvent())
-         return;
-     }
-  }
-
 bool PerformHandshake()
   {
    g_handshake_attempted=true;
@@ -1081,8 +951,6 @@ int OnInit()
    g_last_send_status="idle";
    g_last_error="";
    g_last_http_status=0;
-   ArrayResize(g_pending_payloads,0);
-   ArrayResize(g_pending_summaries,0);
 
    LogInfo(StringFormat("Initializing %s v%s",TRAxisEaName,TRAxisEaVersion));
    LogInfo(StringFormat("Configured backend=%s environment=%s handshake=%s events=%s debug=%s timeout=%dms",
@@ -1101,7 +969,6 @@ int OnInit()
    else
       LogWarn("Handshake on init is disabled. The EA will still try to send events if they occur.");
 
-   EventSetTimer(1);
    UpdateChartStatus();
    return INIT_SUCCEEDED;
   }
@@ -1125,18 +992,12 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &
       return;
      }
 
-   QueueTradeEvent(trans,request,result);
-  }
-
-void OnTimer()
-  {
-   FlushPendingEvents(TRAxisFlushBatchSize);
+   SendTradeEvent(trans,request,result);
   }
 
 void OnDeinit(const int reason)
   {
    LogInfo(StringFormat("Deinitializing %s. reason=%d",TRAxisEaName,reason));
-   EventKillTimer();
 
    if(EnableChartStatus)
       Comment("");
