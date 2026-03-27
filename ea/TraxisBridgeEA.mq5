@@ -4,7 +4,7 @@
 #property description "Traxis MT5 Bridge EA"
 #property description "MVP bridge for handshake and raw MT5 event forwarding."
 
-input string ApiBaseUrl = "";
+input string ApiBaseUrl = "https://www.traxisapp.com";
 input string ConnectionToken = "";
 input string Environment = "demo";
 input bool EnableDebugLogs = true;
@@ -210,6 +210,54 @@ string CurrentIsoTimestamp()
    return FormatDateTimeIso(timestamp);
   }
 
+int ResolveTradeServerOffsetSeconds()
+  {
+   datetime trade_server_time=TimeTradeServer();
+   datetime utc_time=TimeGMT();
+
+   if(trade_server_time>0 && utc_time>0)
+      return (int)(trade_server_time-utc_time);
+
+   datetime current_time=TimeCurrent();
+   if(current_time>0 && utc_time>0)
+      return (int)(current_time-utc_time);
+
+   return 0;
+  }
+
+int ResolveTradeServerOffsetMinutes()
+  {
+   return ResolveTradeServerOffsetSeconds()/60;
+  }
+
+datetime NormalizeTradeServerTimeToUtc(const datetime timestamp)
+  {
+   if(timestamp<=0)
+      return 0;
+
+   return (datetime)(timestamp-ResolveTradeServerOffsetSeconds());
+  }
+
+long NormalizeTradeServerMillisecondsToUtc(const long timestamp_msc)
+  {
+   if(timestamp_msc<=0)
+      return 0;
+
+   return timestamp_msc-((long)ResolveTradeServerOffsetSeconds()*1000);
+  }
+
+string FormatTradeServerDateTimeIso(const datetime timestamp)
+  {
+   datetime utc_timestamp=NormalizeTradeServerTimeToUtc(timestamp);
+   return FormatDateTimeIso(utc_timestamp);
+  }
+
+string FormatTradeServerMillisecondsIso(const long timestamp_msc)
+  {
+   long utc_timestamp_msc=NormalizeTradeServerMillisecondsToUtc(timestamp_msc);
+   return FormatMillisecondsIso(utc_timestamp_msc);
+  }
+
 string BuildTimezoneLabel()
   {
    int diff_minutes=(int)((TimeLocal()-TimeGMT())/60);
@@ -398,6 +446,7 @@ string BuildTerminalJson()
    JsonAddField(json,first,"build",JsonLongValue(TerminalInfoInteger(TERMINAL_BUILD)));
    JsonAddField(json,first,"language",JsonNullableString(TerminalInfoString(TERMINAL_LANGUAGE)));
    JsonAddField(json,first,"timezone",JsonNullableString(BuildTimezoneLabel()));
+   JsonAddField(json,first,"trade_server_offset_minutes",JsonLongValue(ResolveTradeServerOffsetMinutes()));
    json+="}";
 
    return json;
@@ -642,7 +691,7 @@ string BuildTransactionJson(const MqlTradeTransaction &trans,const long position
    JsonAddField(json,first,"order_state",JsonNullableString(EnumToString(trans.order_state)));
    JsonAddField(json,first,"deal_type",JsonNullableString(EnumToString(trans.deal_type)));
    JsonAddField(json,first,"time_type",JsonNullableString(EnumToString(trans.time_type)));
-   JsonAddField(json,first,"time_expiration",JsonNullableString(FormatDateTimeIso(trans.time_expiration)));
+   JsonAddField(json,first,"time_expiration",JsonNullableString(FormatTradeServerDateTimeIso(trans.time_expiration)));
    JsonAddField(json,first,"price",JsonKnownDouble(MathAbs(trans.price)>0.0,trans.price));
    JsonAddField(json,first,"price_trigger",JsonKnownDouble(MathAbs(trans.price_trigger)>0.0,trans.price_trigger));
    JsonAddField(json,first,"price_sl",JsonKnownDouble(MathAbs(trans.price_sl)>0.0,trans.price_sl));
@@ -674,7 +723,7 @@ string BuildRequestJson(const MqlTradeRequest &request)
    JsonAddField(json,first,"type",JsonNullableString(EnumToString(request.type)));
    JsonAddField(json,first,"type_filling",JsonNullableString(EnumToString(request.type_filling)));
    JsonAddField(json,first,"type_time",JsonNullableString(EnumToString(request.type_time)));
-   JsonAddField(json,first,"expiration",JsonNullableString(FormatDateTimeIso(request.expiration)));
+   JsonAddField(json,first,"expiration",JsonNullableString(FormatTradeServerDateTimeIso(request.expiration)));
    JsonAddField(json,first,"comment",JsonNullableString(request.comment));
    JsonAddField(json,first,"position",JsonTicketValue(request.position));
    JsonAddField(json,first,"position_by",JsonTicketValue(request.position_by));
@@ -706,7 +755,7 @@ string BuildResultJson(const MqlTradeResult &result)
 string ResolveTransactionTimestamp(const long deal_time_msc)
   {
    if(deal_time_msc>0)
-      return FormatMillisecondsIso(deal_time_msc);
+      return FormatTradeServerMillisecondsIso(deal_time_msc);
 
    datetime fallback=TimeTradeServer();
    if(fallback<=0)
@@ -714,7 +763,7 @@ string ResolveTransactionTimestamp(const long deal_time_msc)
    if(fallback<=0)
       fallback=TimeLocal();
 
-   return FormatDateTimeIso(fallback);
+   return FormatTradeServerDateTimeIso(fallback);
   }
 
 string BuildClientEventId(const MqlTradeTransaction &trans,const ulong capture_sequence)
@@ -779,6 +828,7 @@ string BuildEventJson(const MqlTradeTransaction &trans,const MqlTradeRequest &re
      }
 
    string transaction_time=ResolveTransactionTimestamp(deal_time_msc);
+   long transaction_time_msc_utc=NormalizeTradeServerMillisecondsToUtc(deal_time_msc);
    string client_event_id=BuildClientEventId(trans,capture_sequence);
 
    string json="{";
@@ -786,7 +836,7 @@ string BuildEventJson(const MqlTradeTransaction &trans,const MqlTradeRequest &re
 
    JsonAddField(json,first,"event_type",JsonNullableString(EnumToString(trans.type)));
    JsonAddField(json,first,"transaction_time",JsonNullableString(transaction_time));
-   JsonAddField(json,first,"transaction_time_msc",deal_time_msc>0 ? JsonLongValue(deal_time_msc) : "null");
+   JsonAddField(json,first,"transaction_time_msc",transaction_time_msc_utc>0 ? JsonLongValue(transaction_time_msc_utc) : "null");
    JsonAddField(json,first,"order_ticket",JsonTicketValue(trans.order));
    JsonAddField(json,first,"deal_ticket",JsonTicketValue(trans.deal));
    JsonAddField(json,first,"position_ticket",JsonTicketValue(trans.position));
@@ -804,6 +854,8 @@ string BuildEventJson(const MqlTradeTransaction &trans,const MqlTradeRequest &re
    JsonAddField(json,first,"client_event_id",JsonStringValue(client_event_id));
    JsonAddField(json,first,"client_capture_sequence",JsonULongValue(capture_sequence));
    JsonAddField(json,first,"captured_at",JsonStringValue(CurrentIsoTimestamp()));
+   JsonAddField(json,first,"trade_server_offset_minutes",JsonLongValue(ResolveTradeServerOffsetMinutes()));
+   JsonAddField(json,first,"transaction_time_server_msc",deal_time_msc>0 ? JsonLongValue(deal_time_msc) : "null");
    JsonAddField(json,first,"deal_entry",JsonNullableString(deal_entry_name));
    JsonAddField(json,first,"deal_reason",JsonNullableString(deal_reason_name));
    JsonAddField(json,first,"deal_comment",JsonNullableString(deal_comment));
