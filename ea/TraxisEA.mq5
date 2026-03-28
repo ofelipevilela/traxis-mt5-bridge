@@ -12,6 +12,8 @@ input int RequestTimeoutMs = 5000;
 input bool EnableHandshakeOnInit = true;
 input bool EnableEventSending = true;
 input bool EnableChartStatus = true;
+input bool EnableSelectiveCapture = true;
+input bool CapturePositionStateEvents = true;
 
 string TRAxisEaName = "Traxis MT5 Bridge";
 string TRAxisEaVersion = "0.1.0";
@@ -329,6 +331,36 @@ string ResolveDirection(const MqlTradeTransaction &trans,const string deal_type_
    return direction;
   }
 
+string ResolveCaptureModeLabel()
+  {
+   if(!EnableSelectiveCapture)
+      return "verbose";
+
+   if(CapturePositionStateEvents)
+      return "selective_execution_and_position";
+
+   return "selective_execution_only";
+  }
+
+bool IsRelevantEventType(const string event_type)
+  {
+   if(event_type=="TRADE_TRANSACTION_DEAL_ADD")
+      return true;
+
+   if(event_type=="TRADE_TRANSACTION_POSITION" && CapturePositionStateEvents)
+      return true;
+
+   return false;
+  }
+
+bool ShouldSendEvent(const MqlTradeTransaction &trans)
+  {
+   if(!EnableSelectiveCapture)
+      return true;
+
+   return IsRelevantEventType(EnumToString(trans.type));
+  }
+
 bool ValidateInputs(string &error_message)
   {
    string base_url=NormalizeBaseUrl(ApiBaseUrl);
@@ -369,6 +401,7 @@ void UpdateChartStatus()
    string status=TRAxisEaName+" v"+TRAxisEaVersion;
    status+="\nHandshake: "+g_handshake_status;
    status+="\nEvents: "+g_last_send_status;
+   status+="\nCapture: "+ResolveCaptureModeLabel();
    status+="\nLast HTTP: ";
    if(g_last_http_status==0)
       status+="-";
@@ -416,6 +449,7 @@ string BuildCapabilitiesJson()
    json+=","+JsonStringValue("single_event_post");
    json+=","+JsonStringValue("http_webrequest");
    json+=","+JsonStringValue("chart_status");
+   json+=","+JsonStringValue("selective_capture");
    json+="]";
    return json;
   }
@@ -459,6 +493,7 @@ string BuildEaJson()
 
    JsonAddField(json,first,"name",JsonStringValue(TRAxisEaName));
    JsonAddField(json,first,"version",JsonStringValue(TRAxisEaVersion));
+   JsonAddField(json,first,"capture_mode",JsonStringValue(ResolveCaptureModeLabel()));
    JsonAddField(json,first,"capabilities",BuildCapabilitiesJson());
    json+="}";
 
@@ -876,6 +911,7 @@ string BuildEventsPayload(const string event_json,const ulong capture_sequence)
 
    JsonAddField(json,first,"batch_id",JsonStringValue(batch_id));
    JsonAddField(json,first,"sent_at",JsonStringValue(CurrentIsoTimestamp()));
+   JsonAddField(json,first,"capture_mode",JsonStringValue(ResolveCaptureModeLabel()));
    JsonAddField(json,first,"account",BuildAccountJson());
    JsonAddField(json,first,"terminal",BuildTerminalJson());
    JsonAddField(json,first,"ea",BuildEaJson());
@@ -1012,6 +1048,7 @@ int OnInit()
                         EnableEventSending ? "on" : "off",
                         EnableDebugLogs ? "on" : "off",
                         RequestTimeoutMs));
+   LogInfo(StringFormat("Capture mode=%s",ResolveCaptureModeLabel()));
 
    g_handshake_status="ready";
    UpdateChartStatus();
@@ -1040,6 +1077,19 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &
       g_last_send_status="disabled";
       g_last_send_at=CurrentIsoTimestamp();
       LogWarn("Event sending is disabled. Event observed locally only.");
+      UpdateChartStatus();
+      return;
+     }
+
+   if(!ShouldSendEvent(trans))
+     {
+      g_last_send_status="filtered";
+      g_last_send_at=CurrentIsoTimestamp();
+      LogDebug(StringFormat("Skipping non-relevant MT5 event type=%s order=%I64u deal=%I64u position=%I64u",
+                            EnumToString(trans.type),
+                            trans.order,
+                            trans.deal,
+                            trans.position));
       UpdateChartStatus();
       return;
      }
